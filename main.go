@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -42,7 +44,17 @@ func withHints(err error, hints ...string) error {
 }
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	os.Exit(runMain(os.Args[1:]))
+}
+
+func runMain(args []string) int {
+	restore := prepareSession()
+	defer restore()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	if err := runContext(ctx, args); err != nil {
 		fmt.Fprintln(os.Stderr)
 		fmt.Fprintln(os.Stderr, "Error:", err)
 
@@ -54,11 +66,16 @@ func main() {
 				fmt.Fprintln(os.Stderr, "-", hint)
 			}
 		}
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func run(args []string) error {
+	return runContext(context.Background(), args)
+}
+
+func runContext(ctx context.Context, args []string) error {
 	if len(args) != 1 {
 		return errors.New("usage: pride-checksum-helper <folder>")
 	}
@@ -83,12 +100,15 @@ func run(args []string) error {
 		return fmt.Errorf("this does not look like a folder: %s", dataFolder)
 	}
 
-	// Check every name before the slow zipping starts.
+	// Check every name and write access before the slow zipping or hashing starts.
 	files, err := collectFiles(dataFolder)
 	if err != nil {
 		return err
 	}
-	zipped, err := zipWatersRawFolders(dataFolder)
+	if err := checkFolderWritable(dataFolder); err != nil {
+		return err
+	}
+	zipped, err := zipWatersRawFolders(ctx, dataFolder)
 	if err != nil {
 		return err
 	}
@@ -108,7 +128,7 @@ func run(args []string) error {
 
 	results := make([]fileResult, 0, len(files))
 	for i, file := range files {
-		sum, err := hashFile(i+1, len(files), file.path, file.name)
+		sum, err := hashFile(ctx, i+1, len(files), file.path, file.name)
 		if err != nil {
 			return err
 		}
@@ -125,6 +145,40 @@ func run(args []string) error {
 	fmt.Println("Done.")
 	fmt.Println("checksum.txt was saved in:")
 	fmt.Println(dataFolder)
+	return nil
+}
+
+func checkFolderWritable(dataFolder string) error {
+	probe, err := os.CreateTemp(dataFolder, ".pride-checksum-write-test-*")
+	if err != nil {
+		return withHints(
+			fmt.Errorf("cannot write to folder %q: %w", dataFolder, err),
+			"Check that you have permission to create files in this folder.",
+			"If this is a read-only or shared folder, copy the files to a writable folder first.",
+		)
+	}
+
+	probePath := probe.Name()
+	closeErr := probe.Close()
+	removeErr := retryFileOp(func() error {
+		err := os.Remove(probePath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
+	if closeErr != nil {
+		return withHints(
+			fmt.Errorf("cannot write to folder %q: %w", dataFolder, closeErr),
+			"Check that there is enough free space and that the drive is still connected.",
+		)
+	}
+	if removeErr != nil {
+		return withHints(
+			fmt.Errorf("could not remove write-test file %q: %w", probePath, removeErr),
+			"Check that you have permission to delete files in this folder, and delete the test file by hand.",
+		)
+	}
 	return nil
 }
 
@@ -210,24 +264,14 @@ func validateFileName(name string) error {
 	return nil
 }
 
-func hashFile(index, total int, path, name string) (string, error) {
-	file, err := os.Open(path)
+func hashFile(ctx context.Context, index, total int, path, name string) (string, error) {
+	file, err := openResumableFile(ctx, path, func(attempt, maxAttempts int) {
+		fmt.Printf("Read error on %s, retrying (%d/%d)...\n", name, attempt, maxAttempts)
+	})
 	if err != nil {
-		return "", withHints(
-			fmt.Errorf("could not open %q: %w", path, err),
-			"Check that the file is not open in another program.",
-			"If this is a mapped network drive, check that the connection is still active.",
-		)
+		return "", err
 	}
 	defer file.Close()
-
-	info, err := file.Stat()
-	if err != nil {
-		return "", withHints(
-			fmt.Errorf("could not inspect %q: %w", path, err),
-			"Check that the file still exists and is not locked by another program.",
-		)
-	}
 
 	fmt.Printf("[ %d / %d ] Processing: %s\n", index, total, path)
 
@@ -235,6 +279,7 @@ func hashFile(index, total int, path, name string) (string, error) {
 	buffer := make([]byte, bufferSize)
 	var readTotal int64
 	lastProgress := time.Now()
+	size := file.Size()
 
 	for {
 		n, readErr := file.Read(buffer)
@@ -244,8 +289,8 @@ func hashFile(index, total int, path, name string) (string, error) {
 				return "", fmt.Errorf("could not hash %q: %w", path, err)
 			}
 
-			if info.Size() > 0 && time.Since(lastProgress) >= time.Second {
-				fmt.Printf("[ %d / %d ] Progress: %s %.1f%%\n", index, total, name, float64(readTotal)*100/float64(info.Size()))
+			if size > 0 && time.Since(lastProgress) >= time.Second {
+				fmt.Printf("[ %d / %d ] Progress: %s %.1f%%\n", index, total, name, float64(readTotal)*100/float64(size))
 				lastProgress = time.Now()
 			}
 		}
@@ -256,11 +301,7 @@ func hashFile(index, total int, path, name string) (string, error) {
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
-		return "", withHints(
-			fmt.Errorf("could not read %q after %d bytes: %w", path, readTotal, readErr),
-			"Check that the file is not open in another program and was fully copied before running the checksum.",
-			"If this is a mapped network drive, try running again or copying the file to a local drive first.",
-		)
+		return "", readErr
 	}
 
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -299,7 +340,13 @@ func writeChecksumFile(dataFolder string, results []fileResult) error {
 		return err
 	}
 
-	if err := os.Remove(finalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := retryFileOp(func() error {
+		err := os.Remove(finalPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}); err != nil {
 		_ = os.Remove(tempPath)
 		return withHints(
 			fmt.Errorf("could not replace existing %q: %w", finalPath, err),
@@ -307,7 +354,9 @@ func writeChecksumFile(dataFolder string, results []fileResult) error {
 			"Check that you have permission to replace files in the data folder.",
 		)
 	}
-	if err := os.Rename(tempPath, finalPath); err != nil {
+	if err := retryFileOp(func() error {
+		return os.Rename(tempPath, finalPath)
+	}); err != nil {
 		_ = os.Remove(tempPath)
 		if restoreErr := restoreExistingChecksum(finalPath, existingChecksum, existingMode); restoreErr != nil {
 			return withHints(

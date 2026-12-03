@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +30,7 @@ func isWatersRawFolder(name string) bool {
 
 // zipWatersRawFolders makes "<folder>.raw.zip" beside each .raw folder and
 // returns how many .raw folders it found.
-func zipWatersRawFolders(dataFolder string) (int, error) {
+func zipWatersRawFolders(ctx context.Context, dataFolder string) (int, error) {
 	entries, err := os.ReadDir(dataFolder)
 	if err != nil {
 		return 0, withHints(
@@ -47,14 +48,14 @@ func zipWatersRawFolders(dataFolder string) (int, error) {
 	}
 
 	for i, folder := range folders {
-		if err := ensureRawZip(i+1, len(folders), dataFolder, folder); err != nil {
+		if err := ensureRawZip(ctx, i+1, len(folders), dataFolder, folder); err != nil {
 			return 0, err
 		}
 	}
 	return len(folders), nil
 }
 
-func ensureRawZip(index, total int, dataFolder, folder string) error {
+func ensureRawZip(ctx context.Context, index, total int, dataFolder, folder string) error {
 	zipName := folder + ".zip"
 	zipPath := filepath.Join(dataFolder, zipName)
 
@@ -86,7 +87,7 @@ func ensureRawZip(index, total int, dataFolder, folder string) error {
 	}
 
 	fmt.Printf("[ %d / %d ] Zipping Waters .raw folder: %s\n", index, total, folder)
-	if err := writeRawZip(zipPath, entries, func(percent float64) {
+	if err := writeRawZip(ctx, zipPath, entries, func(percent float64) {
 		fmt.Printf("[ %d / %d ] Zip progress: %s %.1f%%\n", index, total, folder, percent)
 	}); err != nil {
 		return withHints(
@@ -192,10 +193,12 @@ func checkExistingRawZip(zipPath, folder string, entries []rawEntry) error {
 	return nil
 }
 
-func writeRawZip(zipPath string, entries []rawEntry, progress func(percent float64)) error {
+func writeRawZip(ctx context.Context, zipPath string, entries []rawEntry, progress func(percent float64)) error {
 	var total int64
 	for _, entry := range entries {
-		total += entry.size
+		if !entry.isDir {
+			total += entry.size
+		}
 	}
 
 	tmpPath := zipPath + ".tmp"
@@ -205,15 +208,17 @@ func writeRawZip(zipPath string, entries []rawEntry, progress func(percent float
 	}
 
 	zipWriter := zip.NewWriter(file)
-	err = addRawEntries(zipWriter, entries, total, progress)
-	if closeErr := zipWriter.Close(); err == nil {
-		err = closeErr
+	err = addRawEntries(ctx, zipWriter, entries, total, progress)
+	if err == nil {
+		err = zipWriter.Close()
 	}
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(tmpPath, zipPath)
+		err = retryFileOp(func() error {
+			return os.Rename(tmpPath, zipPath)
+		})
 	}
 	if err != nil {
 		_ = os.Remove(tmpPath)
@@ -221,12 +226,15 @@ func writeRawZip(zipPath string, entries []rawEntry, progress func(percent float
 	return err
 }
 
-func addRawEntries(zipWriter *zip.Writer, entries []rawEntry, total int64, progress func(percent float64)) error {
+func addRawEntries(ctx context.Context, zipWriter *zip.Writer, entries []rawEntry, total int64, progress func(percent float64)) error {
 	buffer := make([]byte, bufferSize)
 	var done int64
 	lastProgress := time.Now()
 
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		header := &zip.FileHeader{Name: entry.name, Method: zip.Deflate, Modified: entry.mod}
 		if entry.isDir {
 			header.Name += "/"
@@ -240,7 +248,9 @@ func addRawEntries(zipWriter *zip.Writer, entries []rawEntry, total int64, progr
 			continue
 		}
 
-		source, err := os.Open(entry.path)
+		source, err := openResumableFile(ctx, entry.path, func(attempt, maxAttempts int) {
+			fmt.Printf("Read error on %s, retrying (%d/%d)...\n", entry.name, attempt, maxAttempts)
+		})
 		if err != nil {
 			return err
 		}
@@ -252,12 +262,12 @@ func addRawEntries(zipWriter *zip.Writer, entries []rawEntry, total int64, progr
 					return err
 				}
 				done += int64(n)
-				if time.Since(lastProgress) >= time.Second {
+				if total > 0 && time.Since(lastProgress) >= time.Second {
 					progress(float64(done) * 100 / float64(total))
 					lastProgress = time.Now()
 				}
 			}
-			if readErr == io.EOF {
+			if errors.Is(readErr, io.EOF) {
 				break
 			}
 			if readErr != nil {
