@@ -16,10 +16,11 @@ type readSeekStatCloser interface {
 	Stat() (os.FileInfo, error)
 }
 
+// A dropped network share can take tens of seconds to reconnect.
 var readRetryBackoff = []time.Duration{
-	1 * time.Second,
 	2 * time.Second,
-	4 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
 }
 
 var fileOpBackoff = []time.Duration{
@@ -135,6 +136,8 @@ func (r *resumableFile) Read(p []byte) (int, error) {
 		n, err := r.file.Read(p)
 		if n > 0 {
 			r.offset += int64(n)
+			// Progress since the last failure earns a fresh set of retries, so a long run survives several separate drops.
+			r.retries = 0
 			if err != nil && !errors.Is(err, io.EOF) {
 				// Return the valid bytes first, then reopen before the next read.
 				_ = r.Close()

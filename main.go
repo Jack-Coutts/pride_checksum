@@ -181,35 +181,21 @@ func runContext(ctx context.Context, args []string) error {
 	return nil
 }
 
+// checkFolderWritable probes with the temporary checksum file itself, so a leftover is one the helper already ignores.
 func checkFolderWritable(dataFolder string) error {
-	probe, err := os.CreateTemp(dataFolder, ".pride-checksum-write-test-*")
+	probePath := filepath.Join(dataFolder, tempFileName)
+	probe, err := os.Create(probePath)
+	if err == nil {
+		err = probe.Close()
+	}
+	if err == nil {
+		err = retryFileOp(func() error { return os.Remove(probePath) })
+	}
 	if err != nil {
 		return withHints(
 			fmt.Errorf("cannot write to folder %q: %w", dataFolder, err),
-			"Check that you have permission to create files in this folder.",
+			"Check that you have permission to create and delete files in this folder.",
 			"If this is a read-only or shared folder, copy the files to a writable folder first.",
-		)
-	}
-
-	probePath := probe.Name()
-	closeErr := probe.Close()
-	removeErr := retryFileOp(func() error {
-		err := os.Remove(probePath)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	})
-	if closeErr != nil {
-		return withHints(
-			fmt.Errorf("cannot write to folder %q: %w", dataFolder, closeErr),
-			"Check that there is enough free space and that the drive is still connected.",
-		)
-	}
-	if removeErr != nil {
-		return withHints(
-			fmt.Errorf("could not remove write-test file %q: %w", probePath, removeErr),
-			"Check that you have permission to delete files in this folder, and delete the test file by hand.",
 		)
 	}
 	return nil
