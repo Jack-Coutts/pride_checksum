@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -268,6 +269,56 @@ func TestResumableFileAbortsWhenFileChangesBeforeResume(t *testing.T) {
 				t.Fatal("expected resume to abort when file changed")
 			}
 		})
+	}
+}
+
+func TestRunParallelHashingPreservesOrderAndMatchesOverlappedSHA1(t *testing.T) {
+	dir := t.TempDir()
+	// Include one file larger than bufferSize so the overlapped reader path is exercised.
+	large := bytes.Repeat([]byte("pride-checksum-block-"), (bufferSize/21)+100)
+	files := []struct {
+		name string
+		data []byte
+	}{
+		{"Zeta.bin", []byte("zeta")},
+		{"alpha.bin", large},
+		{"Beta.bin", bytes.Repeat([]byte("beta"), 2000)},
+		{"gamma.bin", []byte("gamma")},
+		{"delta.bin", []byte("")},
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f.name), f.data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", f.name, err)
+		}
+	}
+
+	if err := run([]string{dir}); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(dir, checksumFileName))
+	if err != nil {
+		t.Fatalf("read checksum: %v", err)
+	}
+
+	wantOrder := []struct {
+		name string
+		data []byte
+	}{
+		{"alpha.bin", large},
+		{"Beta.bin", bytes.Repeat([]byte("beta"), 2000)},
+		{"delta.bin", []byte("")},
+		{"gamma.bin", []byte("gamma")},
+		{"Zeta.bin", []byte("zeta")},
+	}
+	var want strings.Builder
+	want.WriteString("# SHA-1 Checksum \n")
+	for _, f := range wantOrder {
+		sum := sha1.Sum(f.data)
+		want.WriteString(f.name + "\t" + hex.EncodeToString(sum[:]) + "\n")
+	}
+	if string(gotBytes) != want.String() {
+		t.Fatalf("checksum.txt mismatch:\ngot:\n%s\nwant:\n%s", gotBytes, want.String())
 	}
 }
 

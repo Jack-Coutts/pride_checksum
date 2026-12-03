@@ -84,11 +84,13 @@ chmod +x run_checksum.sh
 
 ## What Happens During a Run
 
-- Any Waters `.raw` folders are zipped first.
-- The helper prints progress as it processes each file.
+- The helper checks filenames and folder write access before any zipping or hashing starts.
+- Any Waters `.raw` folders are zipped first, in parallel when there is more than one, and newly created zips are checksummed as they are written.
+- The helper prints progress as it processes each file. When several files run in parallel, progress lines may arrive in completion order, while `checksum.txt` stays sorted.
+- On a brief read error (such as a network share hiccup), the helper retries a few times after checking that the file has not changed. If reading still fails, the helper stops with the file path and error.
+- On Windows, the helper asks the PC not to sleep while running and turns off console QuickEdit mode so clicking inside the window does not pause progress.
 - `checksum.txt` is only written at the end, after every file has been hashed successfully.
 - While the run is in progress, a temporary file called `checksum.txt.tmp` may appear.
-- If a file cannot be read, the helper stops with the file path and error.
 - If the run fails, any existing `checksum.txt` is left unchanged.
 
 ## Filename Requirements
@@ -147,7 +149,7 @@ For more background, see the [PRIDE checksum documentation](https://www.ebi.ac.u
 
 ## For Maintainers
 
-The files in `bin/` are built from the Go source code in `main.go` and `waters_raw.go`.
+The files in `bin/` are built from the Go source files in this folder.
 
 If you change the program, rebuild the ready-to-run copies with:
 
