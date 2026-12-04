@@ -190,3 +190,89 @@ func TestRunRemovesLeftoverTempZip(t *testing.T) {
 		t.Fatalf("leftover temporary zip was checksummed:\n%s", got)
 	}
 }
+
+func TestRunParallelWatersRawFoldersOrderAndSinglePassHash(t *testing.T) {
+	dir := t.TempDir()
+	names := []string{"run_c.raw", "Run_a.raw", "run_d.raw", "run_b.raw", "run_e.raw", "run_f.raw"}
+	for i, name := range names {
+		rawDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(rawDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		writeFile(t, filepath.Join(rawDir, "_HEADER.TXT"), name)
+		writeFile(t, filepath.Join(rawDir, "_FUNC001.DAT"), strings.Repeat(name, 2000*(i+1)))
+	}
+	writeFile(t, filepath.Join(dir, "manifest.txt"), "manifest")
+
+	if err := run([]string{dir}); err != nil {
+		t.Fatalf("first run failed: %v", err)
+	}
+	firstChecksum, err := os.ReadFile(filepath.Join(dir, checksumFileName))
+	if err != nil {
+		t.Fatalf("read first checksum: %v", err)
+	}
+
+	// Verify every single-pass zip hash matches the actual zip bytes on disk and order is sorted.
+	wantNames := []string{
+		"manifest.txt",
+		"Run_a.raw.zip",
+		"run_b.raw.zip",
+		"run_c.raw.zip",
+		"run_d.raw.zip",
+		"run_e.raw.zip",
+		"run_f.raw.zip",
+	}
+	var want strings.Builder
+	want.WriteString("# SHA-1 Checksum \n")
+	for _, name := range wantNames {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		sum := sha1.Sum(data)
+		want.WriteString(name + "\t" + hex.EncodeToString(sum[:]) + "\n")
+	}
+	if string(firstChecksum) != want.String() {
+		t.Fatalf("checksum.txt mismatch:\ngot:\n%s\nwant:\n%s", firstChecksum, want.String())
+	}
+
+	// A second run reuses and hashes all zips in parallel and produces identical checksum.txt.
+	if err := run([]string{dir}); err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	secondChecksum, err := os.ReadFile(filepath.Join(dir, checksumFileName))
+	if err != nil {
+		t.Fatalf("read second checksum: %v", err)
+	}
+	if string(secondChecksum) != string(firstChecksum) {
+		t.Fatalf("second run checksum differed:\nfirst:\n%s\nsecond:\n%s", firstChecksum, secondChecksum)
+	}
+}
+
+func TestRunParallelZipErrorLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"ok_1.raw", "ok_2.raw", "ok_3.raw"} {
+		rawDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(rawDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		writeFile(t, filepath.Join(rawDir, "_FUNC001.DAT"), strings.Repeat("payload", 20000))
+	}
+	if err := os.Mkdir(filepath.Join(dir, "broken_empty.raw"), 0o755); err != nil {
+		t.Fatalf("mkdir empty: %v", err)
+	}
+
+	if err := run([]string{dir}); err == nil {
+		t.Fatal("expected empty .raw folder to fail parallel run")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Fatalf("partial temporary file left behind: %s", entry.Name())
+		}
+	}
+}

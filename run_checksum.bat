@@ -9,8 +9,10 @@ if not exist "%HELPER_EXE%" goto missing_helper
 if "%DATA_FOLDER%"=="" goto no_folder
 if not exist "%DATA_FOLDER%\" goto not_a_folder
 
-"%HELPER_EXE%" "%DATA_FOLDER%"
+rem Appending \. stops a trailing backslash (such as X:\) from escaping the closing quote.
+"%HELPER_EXE%" "%DATA_FOLDER%\."
 if errorlevel 1 goto helper_failed
+if not errorlevel 0 goto helper_failed
 
 echo.
 pause
